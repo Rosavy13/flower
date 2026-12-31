@@ -1,0 +1,955 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D ASCII Lily Bouquet</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 42%, #181018 0%, #09060b 65%, #040306 100%);
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      color: #f8fafc;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+      touch-action: none;
+    }
+    canvas:active {
+      cursor: grabbing;
+    }
+  </style>
+</head>
+<body class="relative w-full h-full overflow-hidden">
+
+  <!-- Top-left status badge -->
+  <div class="pointer-events-none fixed top-4 left-4 z-10 flex items-center gap-2.5 rounded-full bg-black/50 px-3.5 py-2 backdrop-blur-md border border-white/10 shadow-lg">
+    <span class="w-2 h-2 rounded-full bg-rose-400 animate-pulse"></span>
+    <span class="text-xs sm:text-sm font-medium tracking-wide text-rose-100">
+      3D ASCII Lily Bouquet
+    </span>
+  </div>
+
+  <!-- Top-right phase pill -->
+  <div id="phaseBadge" class="pointer-events-none fixed top-4 right-4 z-10 rounded-full bg-black/50 px-3.5 py-2 backdrop-blur-md border border-white/10 text-xs font-mono text-amber-200/90 shadow-lg">
+    Growing &amp; Blooming
+  </div>
+
+  <!-- Full-screen ASCII Canvas -->
+  <canvas id="asciiCanvas"></canvas>
+
+  <!-- Bottom Control Bar -->
+  <div class="fixed bottom-4 left-1/2 -translate-x-1/2 z-10 flex flex-wrap items-center justify-center gap-2 sm:gap-3 rounded-2xl bg-black/60 px-3 sm:px-4 py-2.5 backdrop-blur-md border border-white/15 shadow-2xl max-w-[95vw]">
+    <button id="playPauseBtn" class="rounded-xl bg-rose-500/85 hover:bg-rose-500 active:scale-95 transition px-3.5 py-1.5 text-xs font-semibold text-white shadow">
+      Pause
+    </button>
+
+    <button id="rampBtn" class="rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition px-3 py-1.5 text-xs font-medium text-slate-100 border border-white/10">
+      Ramp: Simple
+    </button>
+
+    <button id="replayBtn" class="rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition px-3 py-1.5 text-xs font-medium text-slate-100 border border-white/10">
+      Replay Cycle
+    </button>
+
+    <label class="flex items-center gap-2 text-xs text-slate-200 px-1">
+      <span class="hidden sm:inline text-slate-300">Speed</span>
+      <input id="speedSlider" type="range" min="0.2" max="2.5" step="0.1" value="1.0" class="w-20 sm:w-24 accent-rose-400 cursor-pointer" />
+    </label>
+
+    <button id="resetViewBtn" class="rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition px-3 py-1.5 text-xs font-medium text-slate-100 border border-white/10">
+      Reset View
+    </button>
+  </div>
+
+  <script>
+    (() => {
+      const canvas = document.getElementById("asciiCanvas");
+      const ctx = canvas.getContext("2d", { alpha: true });
+
+      const playPauseBtn = document.getElementById("playPauseBtn");
+      const rampBtn = document.getElementById("rampBtn");
+      const replayBtn = document.getElementById("replayBtn");
+      const speedSlider = document.getElementById("speedSlider");
+      const resetViewBtn = document.getElementById("resetViewBtn");
+      const phaseBadge = document.getElementById("phaseBadge");
+
+      // ASCII luminance ramps
+      const RAMPS = [
+        { name: "Simple", chars: " .:-=+*#%@" },
+        { name: "Dense", chars: " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$" },
+      ];
+      let rampIdx = 0;
+
+      // State & camera controls
+      let isPlaying = true;
+      let speed = 1.0;
+      let elapsed = 0;
+      let lastTime = performance.now();
+
+      let userYaw = 0.0;
+      let userPitch = 0.12;
+      let zoom = 1.0;
+
+      let dragging = false;
+      let lastX = 0;
+      let lastY = 0;
+
+      // Grid & buffer sizing
+      let cols = 100;
+      let rows = 40;
+      let cellW = 10;
+      let cellH = 18;
+      let zBuf = new Float32Array(0);
+      let charBuf = [];
+      let colBuf = new Uint8Array(0);
+
+      // Directional light (normalized)
+      const lightLen = Math.hypot(0.45, 0.72, 0.55);
+      const LIGHT = [0.45 / lightLen, 0.72 / lightLen, 0.55 / lightLen];
+
+      function smoothstep(edge0, edge1, x) {
+        const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+        return t * t * (3 - 2 * t);
+      }
+
+      // --- Bouquet Definition: 14 Parametric 3D Lilies ---
+      const BOUQUET = [
+        {
+          name: "Stargazer",
+          pos: [0.0, 0.42, 0.25],
+          scale: 0.96,
+          tiltX: 0.22,
+          tiltZ: 0.0,
+          yawOffset: 0.0,
+          bloomPhase: 0.0,
+          swayPhase: 0.0,
+          palette: { base: [165, 16, 78], mid: [238, 72, 138], tip: [255, 232, 240], anther: [235, 118, 22] },
+          leaves: [
+            { t: 0.36, yaw: 0.35, length: 1.05, width: 0.22, droop: 0.85 },
+            { t: 0.56, yaw: 2.95, length: 0.95, width: 0.20, droop: 0.92 },
+          ],
+        },
+        {
+          name: "Casablanca",
+          pos: [-1.45, 0.72, -0.18],
+          scale: 0.78,
+          tiltX: 0.14,
+          tiltZ: 0.38,
+          yawOffset: 0.8,
+          bloomPhase: 0.95,
+          swayPhase: 1.2,
+          palette: { base: [195, 212, 198], mid: [242, 246, 244], tip: [255, 255, 255], anther: [215, 112, 24] },
+          leaves: [{ t: 0.40, yaw: 1.9, length: 0.98, width: 0.20, droop: 0.88 }],
+        },
+        {
+          name: "Apricot",
+          pos: [1.48, 0.65, -0.14],
+          scale: 0.80,
+          tiltX: 0.16,
+          tiltZ: -0.40,
+          yawOffset: 1.7,
+          bloomPhase: 1.85,
+          swayPhase: 2.4,
+          palette: { base: [210, 82, 28], mid: [248, 148, 86], tip: [255, 228, 196], anther: [185, 62, 16] },
+          leaves: [{ t: 0.42, yaw: -0.4, length: 0.95, width: 0.20, droop: 0.88 }],
+        },
+        {
+          name: "Lavender",
+          pos: [-1.06, -0.18, 0.78],
+          scale: 0.70,
+          tiltX: 0.36,
+          tiltZ: 0.30,
+          yawOffset: 2.5,
+          bloomPhase: 2.75,
+          swayPhase: 3.6,
+          palette: { base: [112, 62, 168], mid: [182, 134, 232], tip: [244, 228, 255], anther: [228, 142, 32] },
+          leaves: [{ t: 0.38, yaw: 2.5, length: 0.88, width: 0.19, droop: 0.94 }],
+        },
+        {
+          name: "Blush",
+          pos: [1.04, -0.22, 0.74],
+          scale: 0.72,
+          tiltX: 0.34,
+          tiltZ: -0.32,
+          yawOffset: 3.4,
+          bloomPhase: 3.65,
+          swayPhase: 4.8,
+          palette: { base: [204, 88, 118], mid: [248, 168, 188], tip: [255, 240, 244], anther: [220, 128, 28] },
+          leaves: [{ t: 0.38, yaw: 0.2, length: 0.86, width: 0.19, droop: 0.94 }],
+        },
+        {
+          name: "Golden",
+          pos: [0.02, 1.38, -0.96],
+          scale: 0.76,
+          tiltX: -0.02,
+          tiltZ: 0.04,
+          yawOffset: 4.2,
+          bloomPhase: 4.55,
+          swayPhase: 5.7,
+          palette: { base: [198, 132, 18], mid: [248, 198, 62], tip: [255, 246, 192], anther: [185, 78, 18] },
+          leaves: [{ t: 0.48, yaw: 1.3, length: 1.0, width: 0.20, droop: 0.82 }],
+        },
+        {
+          name: "Coral",
+          pos: [-1.18, 1.24, -1.05],
+          scale: 0.72,
+          tiltX: -0.06,
+          tiltZ: 0.34,
+          yawOffset: 5.1,
+          bloomPhase: 0.45,
+          swayPhase: 0.7,
+          palette: { base: [212, 68, 62], mid: [248, 132, 118], tip: [255, 224, 214], anther: [212, 118, 24] },
+          leaves: [{ t: 0.44, yaw: 2.2, length: 0.92, width: 0.19, droop: 0.85 }],
+        },
+        {
+          name: "Ruby",
+          pos: [1.22, 1.18, -1.02],
+          scale: 0.74,
+          tiltX: -0.04,
+          tiltZ: -0.36,
+          yawOffset: 5.9,
+          bloomPhase: 1.35,
+          swayPhase: 1.9,
+          palette: { base: [138, 12, 42], mid: [212, 42, 78], tip: [252, 172, 188], anther: [242, 178, 52] },
+          leaves: [{ t: 0.45, yaw: -0.8, length: 0.94, width: 0.19, droop: 0.86 }],
+        },
+        {
+          name: "Champagne",
+          pos: [0.05, -0.34, 1.18],
+          scale: 0.68,
+          tiltX: 0.46,
+          tiltZ: 0.02,
+          yawOffset: 0.4,
+          bloomPhase: 2.25,
+          swayPhase: 3.1,
+          palette: { base: [214, 178, 136], mid: [246, 228, 198], tip: [255, 250, 242], anther: [215, 118, 28] },
+          leaves: [{ t: 0.36, yaw: 1.6, length: 0.84, width: 0.19, droop: 0.95 }],
+        },
+        {
+          name: "Periwinkle",
+          pos: [-0.52, 1.56, -0.38],
+          scale: 0.69,
+          tiltX: 0.05,
+          tiltZ: 0.18,
+          yawOffset: 3.1,
+          bloomPhase: 3.15,
+          swayPhase: 4.3,
+          palette: { base: [78, 102, 192], mid: [148, 168, 238], tip: [232, 238, 255], anther: [238, 164, 48] },
+          leaves: [{ t: 0.46, yaw: 0.9, length: 0.92, width: 0.19, droop: 0.82 }],
+        },
+        {
+          name: "Orchid",
+          pos: [0.64, 1.52, -0.32],
+          scale: 0.68,
+          tiltX: 0.06,
+          tiltZ: -0.20,
+          yawOffset: 1.2,
+          bloomPhase: 1.65,
+          swayPhase: 2.8,
+          palette: { base: [152, 42, 138], mid: [218, 118, 206], tip: [255, 228, 252], anther: [238, 168, 42] },
+          leaves: [{ t: 0.44, yaw: -1.1, length: 0.90, width: 0.19, droop: 0.84 }],
+        },
+        {
+          name: "Tangerine",
+          pos: [-1.42, 0.22, 0.56],
+          scale: 0.66,
+          tiltX: 0.26,
+          tiltZ: 0.42,
+          yawOffset: 2.1,
+          bloomPhase: 2.95,
+          swayPhase: 3.9,
+          palette: { base: [218, 92, 18], mid: [252, 162, 72], tip: [255, 236, 198], anther: [192, 68, 18] },
+          leaves: [{ t: 0.40, yaw: 2.7, length: 0.86, width: 0.18, droop: 0.90 }],
+        },
+        {
+          name: "SoftRose",
+          pos: [1.44, 0.20, 0.54],
+          scale: 0.67,
+          tiltX: 0.24,
+          tiltZ: -0.42,
+          yawOffset: 4.5,
+          bloomPhase: 4.10,
+          swayPhase: 5.2,
+          palette: { base: [196, 68, 108], mid: [242, 148, 176], tip: [255, 234, 240], anther: [228, 138, 32] },
+          leaves: [{ t: 0.40, yaw: -0.2, length: 0.86, width: 0.18, droop: 0.90 }],
+        },
+        {
+          name: "IvoryMint",
+          pos: [-0.04, 0.98, 0.68],
+          scale: 0.72,
+          tiltX: 0.30,
+          tiltZ: 0.04,
+          yawOffset: 5.4,
+          bloomPhase: 0.75,
+          swayPhase: 1.5,
+          palette: { base: [168, 206, 178], mid: [228, 244, 232], tip: [255, 255, 252], anther: [224, 128, 28] },
+          leaves: [{ t: 0.38, yaw: 1.5, length: 0.88, width: 0.19, droop: 0.86 }],
+        },
+      ];
+
+      const STEM_BASE = [0.0, -2.55, -0.10];
+
+      // Classic lily anatomy: 2 staggered rings of 3 broad, gracefully recurved tepals
+      const LILY_LAYERS = [
+        { count: 3, length: 1.52, width: 0.48, baseTilt: 0.34, tiltAmp: 0.72, phase: 0.0, nu: 22, nv: 12 },
+        { count: 3, length: 1.42, width: 0.44, baseTilt: 0.48, tiltAmp: 0.76, phase: Math.PI / 3.0, nu: 20, nv: 11 },
+      ];
+
+      const N_STAMENS = 6;
+      const N_FILAMENT_PTS = 14;
+      const N_ANTHER_PTS = 10;
+      const N_STEM_U = 28;
+      const N_STEM_V = 8;
+      const N_LEAF_U = 14;
+      const N_LEAF_V = 7;
+      const N_TRUNK_U = 36;
+      const N_TRUNK_V = 18;
+      const N_RIBBON_TURNS = 2.5;
+      const N_RIBBON_PTS = 160;
+      const N_SPARKLES = 95;
+
+      // Orbiting sparkle seeds
+      const SPARKLES = Array.from({ length: N_SPARKLES }, (_, i) => {
+        const seed = (i + 1) * 12.9898;
+        const rand = (k) => {
+          const s = Math.sin(seed * k + i * 78.233) * 43758.5453;
+          return s - Math.floor(s);
+        };
+        const palette = [
+          [255, 232, 148],
+          [255, 198, 224],
+          [242, 248, 255],
+          [198, 228, 255],
+        ];
+        return {
+          radius: 1.45 + rand(1.1) * 1.65,
+          yBase: -1.4 + rand(2.3) * 3.5,
+          yAmp: 0.15 + rand(3.7) * 0.45,
+          speed: (0.35 + rand(4.9) * 0.85) * (rand(5.3) > 0.5 ? 1 : -1),
+          angle0: rand(6.1) * Math.PI * 2,
+          bobSpeed: 0.8 + rand(7.3) * 1.4,
+          twinklePhase: rand(8.7) * Math.PI * 2,
+          color: palette[i % palette.length],
+        };
+      });
+
+      // Pre-allocate geometry buffers
+      let maxPts = 0;
+      for (const fl of BOUQUET) {
+        for (const layer of LILY_LAYERS) maxPts += layer.count * layer.nu * layer.nv;
+        maxPts += N_STAMENS * (N_FILAMENT_PTS + N_ANTHER_PTS);
+        maxPts += N_STEM_U * N_STEM_V;
+        maxPts += fl.leaves.length * N_LEAF_U * N_LEAF_V;
+      }
+      maxPts += N_TRUNK_U * N_TRUNK_V;
+      maxPts += N_RIBBON_PTS + 96; // ribbon band + bow loops + tails
+      maxPts += N_SPARKLES;
+
+      const pts = new Float32Array(maxPts * 3);
+      const norms = new Float32Array(maxPts * 3);
+      const colsRGB = new Float32Array(maxPts * 3);
+
+      function buildRotMat(rx, ry, rz) {
+        const cx = Math.cos(rx), sx = Math.sin(rx);
+        const cy = Math.cos(ry), sy = Math.sin(ry);
+        const cz = Math.cos(rz), sz = Math.sin(rz);
+        return [
+          cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx,
+          sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx,
+          -sy, cy * sx, cy * cx,
+        ];
+      }
+
+      function computeBouquetGeometry(t) {
+        let pIdx = 0;
+        const eps = 1e-3;
+
+        // Synchronized 10-second loop:
+        // 0.0 - 5.5s: flowers grow upward and bloom open; ribbon ties around stems
+        // 5.5 - 8.8s: hold full tied bouquet gently breathing
+        // 8.8 - 10.0s: soft reset transition
+        const cycle = t % 10.0;
+        let growProg, tieProg;
+
+        if (cycle < 5.5) {
+          growProg = smoothstep(0.0, 4.8, cycle);
+          tieProg = smoothstep(3.6, 5.4, cycle);
+          phaseBadge.textContent = cycle < 3.6 ? "Growing & Blooming" : "Tying Ribbon";
+        } else if (cycle < 8.8) {
+          growProg = 1.0;
+          tieProg = 1.0;
+          phaseBadge.textContent = "Ribbon-Tied Bouquet";
+        } else {
+          const fade = 1.0 - smoothstep(8.8, 10.0, cycle);
+          growProg = fade;
+          tieProg = fade;
+          phaseBadge.textContent = "Resetting";
+        }
+
+        const [bx, by, bz] = STEM_BASE;
+
+        for (const fl of BOUQUET) {
+          const swayX = Math.sin(t * 0.72 + fl.swayPhase) * 0.035;
+          const swayZ = Math.cos(t * 0.58 + fl.swayPhase) * 0.035;
+
+          const headX = bx + (fl.pos[0] + swayX - bx) * growProg;
+          const headY = by + (fl.pos[1] - by) * growProg;
+          const headZ = bz + (fl.pos[2] + swayZ - bz) * growProg;
+
+          const sc = fl.scale * (0.15 + 0.85 * growProg);
+          const breathe = 0.06 * Math.sin(t * 1.15 + fl.bloomPhase);
+          const bloom = Math.max(0.0, Math.min(1.0, growProg * 0.94 + breathe));
+
+          const [r0, r1, r2, r3, r4, r5, r6, r7, r8] = buildRotMat(fl.tiltX, fl.yawOffset, fl.tiltZ);
+          const { base: pBase, mid: pMid, tip: pTip, anther: pAnther } = fl.palette;
+
+          // --- 1. Broad, Cupped & Recurved Lily Tepals ---
+          for (const layer of LILY_LAYERS) {
+            const tilt = layer.baseTilt + layer.tiltAmp * bloom;
+            const ct = Math.cos(tilt);
+            const st = Math.sin(tilt);
+            const curlStrength = 0.28 + 0.55 * bloom;
+
+            for (let iu = 0; iu < layer.nu; iu++) {
+              const u = iu / (layer.nu - 1);
+              const u2 = Math.min(1.0, u + eps);
+              const sinPiU = Math.sin(Math.PI * u);
+              const sinPiU2 = Math.sin(Math.PI * u2);
+
+              const profile = Math.sin(Math.PI * Math.pow(u, 0.72)) * (1.0 - 0.14 * u);
+              const profile2 = Math.sin(Math.PI * Math.pow(u2, 0.72)) * (1.0 - 0.14 * u2);
+              const halfW = layer.width * profile;
+              const halfW2 = layer.width * profile2;
+
+              const yLocal = u * layer.length * (1.0 - 0.12 * Math.pow(u, 2.0) * bloom);
+              const recurve = -0.34 * Math.pow(u, 2.1) * curlStrength;
+              const recurve2 = -0.34 * Math.pow(u2, 2.1) * curlStrength;
+
+              let colR, colG, colB;
+              if (u < 0.5) {
+                const f = u * 2.0;
+                colR = pBase[0] + (pMid[0] - pBase[0]) * f;
+                colG = pBase[1] + (pMid[1] - pBase[1]) * f;
+                colB = pBase[2] + (pMid[2] - pBase[2]) * f;
+              } else {
+                const f = (u - 0.5) * 2.0;
+                colR = pMid[0] + (pTip[0] - pMid[0]) * f;
+                colG = pMid[1] + (pTip[1] - pMid[1]) * f;
+                colB = pMid[2] + (pTip[2] - pMid[2]) * f;
+              }
+
+              for (let iv = 0; iv < layer.nv; iv++) {
+                const v = -1.0 + (2.0 * iv) / (layer.nv - 1);
+                const v2 = Math.min(1.0, v + eps);
+
+                const xLocal = v * halfW;
+                const cup = 0.14 * (1.0 - v * v) * sinPiU;
+                const edgeWave = 0.025 * Math.sin(u * Math.PI * 3.0) * Math.abs(v);
+                const zLocal = recurve + cup + edgeWave;
+
+                const dxDu = (v * halfW2 - xLocal) / eps;
+                const dyDu = layer.length;
+                const zU2 = recurve2 + 0.14 * (1.0 - v * v) * sinPiU2 + 0.025 * Math.sin(u2 * Math.PI * 3.0) * Math.abs(v);
+                const dzDu = (zU2 - zLocal) / eps;
+
+                const dxDv = halfW;
+                const dyDv = 0.0;
+                const zV2 = recurve + 0.14 * (1.0 - v2 * v2) * sinPiU + 0.025 * Math.sin(u * Math.PI * 3.0) * Math.abs(v2);
+                const dzDv = (zV2 - zLocal) / eps;
+
+                let nlx = dyDv * dzDu - dzDv * dyDu;
+                let nly = dzDv * dxDu - dxDv * dzDu;
+                let nlz = dxDv * dyDu - dyDv * dxDu;
+                const nLen = Math.hypot(nlx, nly, nlz) || 1e-8;
+                nlx /= nLen; nly /= nLen; nlz /= nLen;
+
+                const px = xLocal;
+                const py = yLocal * ct - zLocal * st;
+                const pz = yLocal * st + zLocal * ct;
+                const nx = nlx;
+                const ny = nly * ct - nlz * st;
+                const nz = nly * st + nlz * ct;
+
+                for (let k = 0; k < layer.count; k++) {
+                  const ang = layer.phase + (2.0 * Math.PI * k) / layer.count;
+                  const ca = Math.cos(ang), sa = Math.sin(ang);
+
+                  const wx = (px * ca + pz * sa) * sc;
+                  const wy = py * sc;
+                  const wz = (-px * sa + pz * ca) * sc;
+
+                  const o = pIdx * 3;
+                  pts[o] = headX + r0 * wx + r1 * wy + r2 * wz;
+                  pts[o + 1] = headY + r3 * wx + r4 * wy + r5 * wz;
+                  pts[o + 2] = headZ + r6 * wx + r7 * wy + r8 * wz;
+
+                  const wnx = nx * ca + nz * sa;
+                  const wny = ny;
+                  const wnz = -nx * sa + nz * ca;
+                  norms[o] = r0 * wnx + r1 * wny + r2 * wnz;
+                  norms[o + 1] = r3 * wnx + r4 * wny + r5 * wnz;
+                  norms[o + 2] = r6 * wnx + r7 * wny + r8 * wnz;
+
+                  colsRGB[o] = colR;
+                  colsRGB[o + 1] = colG;
+                  colsRGB[o + 2] = colB;
+                  pIdx++;
+                }
+              }
+            }
+          }
+
+          // --- 2. Protruding Lily Stamens ---
+          for (let s = 0; s < N_STAMENS; s++) {
+            const ang = (2.0 * Math.PI * s) / N_STAMENS + Math.PI / N_STAMENS;
+            const ca = Math.cos(ang), sa = Math.sin(ang);
+            const reach = (0.34 + 0.28 * bloom) * sc;
+
+            for (let f = 0; f < N_FILAMENT_PTS; f++) {
+              const ft = f / (N_FILAMENT_PTS - 1);
+              const rDist = reach * Math.pow(ft, 0.9);
+              const fy = (0.06 + 0.78 * ft + 0.12 * Math.sin(ft * Math.PI)) * sc;
+              const lx = rDist * ca;
+              const lz = rDist * sa;
+
+              const o = pIdx * 3;
+              pts[o] = headX + r0 * lx + r1 * fy + r2 * lz;
+              pts[o + 1] = headY + r3 * lx + r4 * fy + r5 * lz;
+              pts[o + 2] = headZ + r6 * lx + r7 * fy + r8 * lz;
+
+              norms[o] = r0 * ca + r1 * 0.4 + r2 * sa;
+              norms[o + 1] = r3 * ca + r4 * 0.4 + r5 * sa;
+              norms[o + 2] = r6 * ca + r7 * 0.4 + r8 * sa;
+
+              colsRGB[o] = 235 + 20 * ft;
+              colsRGB[o + 1] = 225 + 20 * ft;
+              colsRGB[o + 2] = 195 + 25 * ft;
+              pIdx++;
+            }
+
+            const tipY = 0.84 * sc;
+            for (let a = 0; a < N_ANTHER_PTS; a++) {
+              const u = -1.0 + (2.0 * a) / (N_ANTHER_PTS - 1);
+              const lx = reach * ca - sa * u * 0.08 * sc;
+              const ly = tipY + Math.cos(u * 1.4) * 0.03 * sc;
+              const lz = reach * sa + ca * u * 0.08 * sc;
+
+              const o = pIdx * 3;
+              pts[o] = headX + r0 * lx + r1 * ly + r2 * lz;
+              pts[o + 1] = headY + r3 * lx + r4 * ly + r5 * lz;
+              pts[o + 2] = headZ + r6 * lx + r7 * ly + r8 * lz;
+
+              norms[o] = r0 * ca + r1 * 0.8 + r2 * sa;
+              norms[o + 1] = r3 * ca + r4 * 0.8 + r5 * sa;
+              norms[o + 2] = r6 * ca + r7 * 0.8 + r8 * sa;
+
+              colsRGB[o] = pAnther[0];
+              colsRGB[o + 1] = pAnther[1];
+              colsRGB[o + 2] = pAnther[2];
+              pIdx++;
+            }
+          }
+
+          // --- 3. Curved Stem Converging to STEM_BASE ---
+          for (let iu = 0; iu < N_STEM_U; iu++) {
+            const st = iu / (N_STEM_U - 1);
+            const curve = Math.sin(st * Math.PI) * 0.16 * growProg;
+            const cx = bx + (headX - bx) * st + curve * (fl.pos[0] >= 0 ? 0.5 : -0.5);
+            const cy = by + (headY - by) * st;
+            const cz = bz + (headZ - bz) * st + curve * 0.25;
+            const sr = 0.048 * (1.0 - 0.18 * st);
+
+            for (let iv = 0; iv < N_STEM_V; iv++) {
+              const phi = (2.0 * Math.PI * iv) / N_STEM_V;
+              const cp = Math.cos(phi), sp = Math.sin(phi);
+
+              const o = pIdx * 3;
+              pts[o] = cx + sr * cp;
+              pts[o + 1] = cy;
+              pts[o + 2] = cz + sr * sp;
+
+              norms[o] = cp;
+              norms[o + 1] = 0.1;
+              norms[o + 2] = sp;
+
+              colsRGB[o] = 28 + 20 * st;
+              colsRGB[o + 1] = 108 + 52 * st;
+              colsRGB[o + 2] = 46 + 18 * st;
+              pIdx++;
+            }
+          }
+
+          // --- 4. Foliage Leaves ---
+          for (const lf of fl.leaves) {
+            const st = lf.t;
+            const curve = Math.sin(st * Math.PI) * 0.16 * growProg;
+            const ax = bx + (headX - bx) * st + curve * (fl.pos[0] >= 0 ? 0.5 : -0.5);
+            const ay = by + (headY - by) * st;
+            const az = bz + (headZ - bz) * st + curve * 0.25;
+            const cyaw = Math.cos(lf.yaw), syaw = Math.sin(lf.yaw);
+            const lScale = smoothstep(0.22, 0.88, growProg);
+
+            for (let iu = 0; iu < N_LEAF_U; iu++) {
+              const u = iu / (N_LEAF_U - 1);
+              const hw = lf.width * lScale * Math.sin(Math.PI * Math.pow(u, 0.72));
+              const ly = u * lf.length * lScale * Math.cos(lf.droop) - 0.16 * u * u * lScale;
+              const lzBase = u * lf.length * lScale * Math.sin(lf.droop);
+
+              for (let iv = 0; iv < N_LEAF_V; iv++) {
+                const v = -1.0 + (2.0 * iv) / (N_LEAF_V - 1);
+                const lx = v * hw;
+                const lz = lzBase + 0.04 * (1.0 - v * v) * Math.sin(Math.PI * u) * lScale;
+
+                const o = pIdx * 3;
+                pts[o] = ax + lx * cyaw + lz * syaw;
+                pts[o + 1] = ay + ly;
+                pts[o + 2] = az - lx * syaw + lz * cyaw;
+
+                norms[o] = 0.85 * syaw;
+                norms[o + 1] = 0.52;
+                norms[o + 2] = 0.85 * cyaw;
+
+                colsRGB[o] = 28 + 34 * u;
+                colsRGB[o + 1] = 128 + 68 * u;
+                colsRGB[o + 2] = 52 + 24 * (1.0 - u);
+                pIdx++;
+              }
+            }
+          }
+        }
+
+        // --- 4b. Textured Green Trunk Supporting the Bouquet ---
+        for (let iu = 0; iu < N_TRUNK_U; iu++) {
+          const u = iu / (N_TRUNK_U - 1);
+          const y = -3.45 + u * (1.85 * growProg + 0.15);
+          const flare = Math.pow(1.0 - u, 2.6) * 0.24;
+          const baseRad = (0.19 + flare) * (0.65 + 0.35 * growProg);
+          const curveX = Math.sin(u * Math.PI * 0.9) * 0.08;
+          const curveZ = -0.05 + Math.cos(u * Math.PI) * 0.04;
+
+          for (let iv = 0; iv < N_TRUNK_V; iv++) {
+            const phi = (2.0 * Math.PI * iv) / N_TRUNK_V;
+            const ridge = 1.0 + 0.08 * Math.sin(phi * 7.0 + u * 5.0);
+            const r = baseRad * ridge;
+            const cp = Math.cos(phi), sp = Math.sin(phi);
+
+            const o = pIdx * 3;
+            pts[o] = curveX + r * cp;
+            pts[o + 1] = y;
+            pts[o + 2] = curveZ + r * sp;
+
+            norms[o] = cp;
+            norms[o + 1] = 0.12;
+            norms[o + 2] = sp;
+
+            const shade = 0.82 + 0.18 * Math.sin(phi * 7.0 + u * 5.0);
+            colsRGB[o] = (24 + 18 * u) * shade;
+            colsRGB[o + 1] = (98 + 56 * u) * shade;
+            colsRGB[o + 2] = (44 + 22 * u) * shade;
+            pIdx++;
+          }
+        }
+
+        // --- 5. Small Fabric Ribbon & Bow Around the Stems ---
+        if (tieProg > 0.02) {
+          const yCenter = -1.62;
+          const rRibbon = 0.255;
+          const activePts = Math.floor(N_RIBBON_PTS * tieProg);
+
+          for (let i = 0; i < activePts; i++) {
+            const u = i / (N_RIBBON_PTS - 1);
+            const ang = u * Math.PI * 2.0 * N_RIBBON_TURNS;
+            const y = yCenter + ((i % 4) - 1.5) * 0.045 + Math.sin(ang) * 0.02;
+            const rad = rRibbon + 0.012 * Math.sin(ang * 2.0);
+            const ca = Math.cos(ang), sa = Math.sin(ang);
+
+            const o = pIdx * 3;
+            pts[o] = rad * ca;
+            pts[o + 1] = y;
+            pts[o + 2] = rad * sa - 0.05;
+
+            norms[o] = ca;
+            norms[o + 1] = 0.25;
+            norms[o + 2] = sa;
+
+            const sheen = 0.80 + 0.20 * Math.sin(ang * 2.0 + u * 6.0);
+            colsRGB[o] = 228 * sheen;
+            colsRGB[o + 1] = 74 * sheen;
+            colsRGB[o + 2] = 112 * sheen;
+            pIdx++;
+          }
+
+          if (tieProg > 0.65) {
+            const bowProg = (tieProg - 0.65) / 0.35;
+
+            for (let i = 0; i < 48; i++) {
+              const side = i < 24 ? 1 : -1;
+              const st = (i % 24) / 23;
+              const a = st * Math.PI;
+              const lx = side * (0.04 + Math.sin(a) * 0.26 * bowProg);
+              const ly = yCenter + Math.sin(a * 2.0) * 0.08 * bowProg;
+              const lz = rRibbon + 0.03 + Math.sin(a) * 0.06 * bowProg;
+
+              const o = pIdx * 3;
+              pts[o] = lx;
+              pts[o + 1] = ly;
+              pts[o + 2] = lz;
+
+              norms[o] = side * 0.35;
+              norms[o + 1] = 0.35;
+              norms[o + 2] = 0.87;
+
+              colsRGB[o] = 242;
+              colsRGB[o + 1] = 92;
+              colsRGB[o + 2] = 128;
+              pIdx++;
+            }
+
+            for (let i = 0; i < 48; i++) {
+              const side = i < 24 ? 1 : -1;
+              const st = (i % 24) / 23;
+              const tx = side * (0.05 + st * 0.20 * bowProg + Math.sin(st * Math.PI) * 0.04);
+              const ty = yCenter - 0.04 - st * 0.34 * bowProg;
+              const tz = rRibbon + 0.02 + Math.sin(st * Math.PI * 1.5) * 0.04;
+
+              const o = pIdx * 3;
+              pts[o] = tx;
+              pts[o + 1] = ty;
+              pts[o + 2] = tz;
+
+              norms[o] = side * 0.18;
+              norms[o + 1] = 0.20;
+              norms[o + 2] = 0.96;
+
+              colsRGB[o] = 216;
+              colsRGB[o + 1] = 64;
+              colsRGB[o + 2] = 102;
+              pIdx++;
+            }
+          }
+        }
+
+        // --- 6. Small Shimmering Points Spinning Randomly Around the Flowers ---
+        for (let i = 0; i < N_SPARKLES; i++) {
+          const sp = SPARKLES[i];
+          const ang = sp.angle0 + t * sp.speed;
+          const x = Math.cos(ang) * sp.radius;
+          const z = Math.sin(ang) * sp.radius;
+          const y = sp.yBase + Math.sin(t * sp.bobSpeed + sp.twinklePhase) * sp.yAmp;
+          const glow = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(t * 3.2 + sp.twinklePhase));
+
+          const o = pIdx * 3;
+          pts[o] = x;
+          pts[o + 1] = y;
+          pts[o + 2] = z;
+
+          norms[o] = LIGHT[0];
+          norms[o + 1] = LIGHT[1];
+          norms[o + 2] = LIGHT[2];
+
+          colsRGB[o] = sp.color[0] * glow;
+          colsRGB[o + 1] = sp.color[1] * glow;
+          colsRGB[o + 2] = sp.color[2] * glow;
+          pIdx++;
+        }
+
+        return pIdx;
+      }
+
+      function handleResize() {
+        try {
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const w = Math.max(320, window.innerWidth);
+          const h = Math.max(240, window.innerHeight);
+
+          canvas.width = Math.floor(w * dpr);
+          canvas.height = Math.floor(h * dpr);
+          canvas.style.width = `${w}px`;
+          canvas.style.height = `${h}px`;
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+          const fontSize = Math.max(9, Math.min(13, Math.floor(Math.min(w / 105, h / 46))));
+          cellW = fontSize * 0.60;
+          cellH = fontSize * 1.12;
+          cols = Math.max(40, Math.floor(w / cellW));
+          rows = Math.max(22, Math.floor(h / cellH));
+
+          const total = cols * rows;
+          zBuf = new Float32Array(total);
+          charBuf = new Array(total);
+          colBuf = new Uint8Array(total * 3);
+
+          ctx.font = `600 ${fontSize}px "JetBrains Mono", "Fira Code", Menlo, Monaco, Consolas, monospace`;
+          ctx.textBaseline = "top";
+          ctx.textAlign = "left";
+        } catch (err) {
+          console.error("Resize error:", err);
+        }
+      }
+
+      function renderFrame(t) {
+        try {
+          const totalPts = computeBouquetGeometry(t);
+          const ramp = RAMPS[rampIdx].chars;
+          const rampMax = ramp.length - 1;
+
+          zBuf.fill(-1e9);
+          charBuf.fill(" ");
+
+          const ry = t * 0.55 + userYaw;
+          const rx = userPitch + 0.08 * Math.sin(t * 0.42);
+          const rz = 0.05 * Math.cos(t * 0.35);
+          const [r0, r1, r2, r3, r4, r5, r6, r7, r8] = buildRotMat(rx, ry, rz);
+
+          const camDist = 6.2 / Math.max(0.45, Math.min(2.4, zoom));
+          const scale = Math.min(cols * 0.44, rows * 0.88) * 1.42;
+          const halfCols = cols * 0.5;
+          const halfRows = rows * 0.5;
+
+          for (let i = 0; i < totalPts; i++) {
+            const o = i * 3;
+            const px = pts[o], py = pts[o + 1], pz = pts[o + 2];
+
+            const x = r0 * px + r1 * py + r2 * pz;
+            const y = r3 * px + r4 * py + r5 * pz + 0.32;
+            const z = r6 * px + r7 * py + r8 * pz + camDist;
+
+            if (z <= 0.45) continue;
+            const invZ = 1.0 / z;
+
+            const sx = Math.floor(halfCols + x * invZ * scale * (cellH / cellW));
+            const sy = Math.floor(halfRows - y * invZ * scale);
+
+            if (sx < 0 || sx >= cols || sy < 0 || sy >= rows) continue;
+            const idx = sy * cols + sx;
+
+            if (invZ > zBuf[idx]) {
+              zBuf[idx] = invZ;
+
+              const nx = r0 * norms[o] + r1 * norms[o + 1] + r2 * norms[o + 2];
+              const ny = r3 * norms[o] + r4 * norms[o + 1] + r5 * norms[o + 2];
+              const nz = r6 * norms[o] + r7 * norms[o + 1] + r8 * norms[o + 2];
+
+              const ndotl = Math.abs(nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]);
+              const lum = Math.max(0, Math.min(1, 0.22 + 0.78 * ndotl));
+              const cIdx = Math.min(rampMax, Math.floor(lum * rampMax));
+              charBuf[idx] = ramp[cIdx];
+
+              const bright = 0.34 + 0.76 * lum;
+              const co = idx * 3;
+              colBuf[co] = Math.min(255, Math.max(0, colsRGB[o] * bright));
+              colBuf[co + 1] = Math.min(255, Math.max(0, colsRGB[o + 1] * bright));
+              colBuf[co + 2] = Math.min(255, Math.max(0, colsRGB[o + 2] * bright));
+            }
+          }
+
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+          for (let y = 0; y < rows; y++) {
+            const rowOff = y * cols;
+            const py = y * cellH;
+            for (let x = 0; x < cols; x++) {
+              const idx = rowOff + x;
+              const ch = charBuf[idx];
+              if (ch === " ") continue;
+              const co = idx * 3;
+              ctx.fillStyle = `rgb(${colBuf[co]},${colBuf[co + 1]},${colBuf[co + 2]})`;
+              ctx.fillText(ch, x * cellW, py);
+            }
+          }
+        } catch (err) {
+          console.error("Render error:", err);
+        }
+      }
+
+      // Pointer / touch orbit controls
+      function startDrag(x, y) {
+        dragging = true;
+        lastX = x;
+        lastY = y;
+      }
+
+      function moveDrag(x, y) {
+        if (!dragging) return;
+        const dx = x - lastX;
+        const dy = y - lastY;
+        lastX = x;
+        lastY = y;
+        userYaw += dx * 0.008;
+        userPitch = Math.max(-1.1, Math.min(1.1, userPitch + dy * 0.008));
+      }
+
+      function endDrag() {
+        dragging = false;
+      }
+
+      canvas.addEventListener("mousedown", (e) => startDrag(e.clientX, e.clientY));
+      window.addEventListener("mousemove", (e) => moveDrag(e.clientX, e.clientY));
+      window.addEventListener("mouseup", endDrag);
+
+      canvas.addEventListener("touchstart", (e) => {
+        if (e.touches.length === 1) startDrag(e.touches[0].clientX, e.touches[0].clientY);
+      }, { passive: true });
+      window.addEventListener("touchmove", (e) => {
+        if (e.touches.length === 1) moveDrag(e.touches[0].clientX, e.touches[0].clientY);
+      }, { passive: true });
+      window.addEventListener("touchend", endDrag);
+
+      canvas.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        zoom = Math.max(0.55, Math.min(2.1, zoom - e.deltaY * 0.001));
+      }, { passive: false });
+
+      // UI Controls
+      playPauseBtn.addEventListener("click", () => {
+        isPlaying = !isPlaying;
+        playPauseBtn.textContent = isPlaying ? "Pause" : "Play";
+      });
+
+      rampBtn.addEventListener("click", () => {
+        rampIdx = (rampIdx + 1) % RAMPS.length;
+        rampBtn.textContent = `Ramp: ${RAMPS[rampIdx].name}`;
+      });
+
+      replayBtn.addEventListener("click", () => {
+        elapsed = 0;
+        isPlaying = true;
+        playPauseBtn.textContent = "Pause";
+      });
+
+      speedSlider.addEventListener("input", () => {
+        speed = parseFloat(speedSlider.value) || 1.0;
+      });
+
+      resetViewBtn.addEventListener("click", () => {
+        userYaw = 0.0;
+        userPitch = 0.12;
+        zoom = 1.0;
+      });
+
+      window.addEventListener("resize", handleResize);
+
+      function animate(now) {
+        const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
+        lastTime = now;
+        if (isPlaying) elapsed += dt * speed;
+        renderFrame(elapsed);
+        requestAnimationFrame(animate);
+      }
+
+      handleResize();
+      requestAnimationFrame(animate);
+    })();
+  </script>
+</body>
+</html>
